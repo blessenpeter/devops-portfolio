@@ -1,6 +1,6 @@
 # Kubernetes: web app on a local kind cluster
 
-A Deployment of nginx on a local Kubernetes cluster built with kind. It shows four things Kubernetes does for an application: it runs several copies, replaces a lost pod, scales, and rolls out a new version without downtime.
+A Deployment of nginx on a local Kubernetes cluster built with kind, with a ClusterIP Service in front of it. It shows what Kubernetes does for an application: it runs several copies, replaces a lost pod, scales, rolls out a new version without downtime, and gives the pods one stable name and address.
 
 ## What is here
 
@@ -8,6 +8,7 @@ A Deployment of nginx on a local Kubernetes cluster built with kind. It shows fo
 |---|---|
 | `deployment.yaml` | Deployment `web`: 5 replicas of nginx 1.29, with CPU and memory requests and limits |
 | `kind-multi.yaml` | kind configuration for a three-node cluster: one control-plane node and two worker nodes |
+| `service.yaml` | Service `web`: type ClusterIP, port 80 to container port 80, selects the pods with the label `app: web` |
 
 ## Tools
 
@@ -24,11 +25,12 @@ kubectl get deployments
 kubectl get pods -o wide
 ```
 
-For the three-node cluster (tests 5 and 6):
+For the three-node cluster (tests 5 to 7):
 
 ```bash
 kind create cluster --name multi --config kind-multi.yaml
 kubectl apply -f deployment.yaml
+kubectl apply -f service.yaml
 kubectl get nodes
 kubectl get pods -o wide
 ```
@@ -112,10 +114,57 @@ web-86964cc978   5         5         5       22h
 
 In a team, a rollback is normally done by reverting the manifest in Git and applying it, so that the file stays the source of truth.
 
+### 7. Service
+
+`service.yaml` puts a ClusterIP Service named `web` in front of the five pods. The Service gets its own address from the Service range, separate from the node and pod addresses:
+
+```
+$ kubectl get services
+NAME         TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+kubernetes   ClusterIP   10.96.0.1       <none>        443/TCP   3d2h
+web          ClusterIP   10.96.180.107   <none>        80/TCP    19s
+```
+
+The selector of the Service (`app: web`) matches the label on the pods, so the EndpointSlice controller lists the five pod addresses as the endpoints of the Service:
+
+```
+$ kubectl get endpointslices -l kubernetes.io/service-name=web
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                                       AGE
+web-fn4ng   IPv4          80      10.244.2.10,10.244.1.6,10.244.2.9 + 2 more...   17m
+```
+
+Another pod reaches the application by the name of the Service. CoreDNS resolves `web` to the Service address, and a kube-proxy rule forwards the request to one of the endpoints. Output trimmed:
+
+```
+$ kubectl run tmp --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- http://web
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+...
+```
+
+I then deleted the pod with the address `10.244.2.10`. Within seconds the endpoints held the address of the replacement pod (`10.244.1.8`) instead, and the address of the Service had not changed:
+
+```
+$ kubectl delete pod web-86964cc978-4wkws
+$ kubectl get endpointslices -l kubernetes.io/service-name=web -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\n"}{end}'
+10.244.1.6
+10.244.2.9
+10.244.2.11
+10.244.1.5
+10.244.1.8
+$ kubectl get service web
+NAME   TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+web    ClusterIP   10.96.180.107   <none>        80/TCP    107m
+```
+
+A ClusterIP Service is reachable only from inside the cluster.
+
 ## Notes
 
 - The manifest is the source of truth. Every change was made in the file and applied with `kubectl apply`.
-- A pod's IP changes when the pod is replaced, so nothing should depend on a pod IP. A Service solves that, and it is the next addition.
+- A pod's IP changes when the pod is replaced, so nothing should depend on a pod IP. Callers use the name of the Service instead.
 
 ## Clean up
 
@@ -126,5 +175,4 @@ kind delete cluster --name multi
 
 ## Next
 
-- A Service in front of the pods
 - A CI check of the manifests in GitHub Actions
